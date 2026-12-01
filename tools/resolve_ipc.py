@@ -4,26 +4,31 @@ Emits the IPC TOML schema the client parses in IPCLoader.cpp:
 per-interface [Name] (interface_id, vtable_rva) plus per-method
 [Name.Method] (method_index, funcHash, wrapper_rva, fencepost, argc).
 
-funcHash / fencepost values are wire constants the wrapper writes into the
-outgoing IPC buffer (4-byte appends). They are NOT build-stable, and stable
-and beta roll them independently: the 1792192922 beta re-rolled five of six
-methods while stable kept the old pair. Select the channel's set with
---channel; a verified exact-DLL profile takes precedence when available.
-Method indexes can change too, so channel alone is not a build identity.
-Re-derive on failure: disassemble the slot's wrapper, find each
-`mov dword ptr [..], imm32` followed by the 4-byte append helper call; first
-immediate = funcHash, second = fencepost. Only the two RVAs resolve per
-build. Resolution chain per interface, all asserted unique (FAIL loudly):
+funcHash / fencepost are wire constants the wrapper writes into the outgoing
+IPC buffer, and method_index is the wrapper's slot in the vtable. Both move
+whenever Valve recompiles steamclient, and they do not track the release
+channel: builds months apart can share a channel but disagree on every one of
+them. So none of the three is configured here. Each wrapper begins by loading
+its own method name into a register, so scanning the vtable for a name tells us
+the index, and decoding the two `mov dword ptr [..], imm32` in that same
+wrapper yields the constants. Resolution chain per interface:
 
   RTTI TypeDescriptor name (pinned, e.g. .?AVIClientUserMap@@)
     -> Complete Object Locator (sig == 1, pTD == TD)
       -> vtable: the address X whose qword at X-8 == COL VA
-        -> wrapper: qword at X + method_index * 8, must be a pdata entry
-           whose first HASH_WINDOW bytes contain the method's funcHash.
+        -> slot i: qword at X + i * 8 is a pdata entry whose wrapper
+           loads a known method name; the name gives the method, the
+           wrapper's immediates give funcHash and fencepost.
+
+Every lookup must land exactly once; anything missing or duplicated fails
+loudly instead of emitting a plausible-looking but wrong descriptor.
 
 Usage:
-    python3 tools/resolve_ipc.py resolve --dll <dll> --channel stable
-        --out-dir ipc/ [--verify <ground-truth.toml>]
+    python3 tools/resolve_ipc.py resolve --dll <dll> --out-dir ipc/
+        [--channel stable|beta] [--verify <ground-truth.toml>]
+
+--channel is accepted for compatibility with existing call sites and no
+longer affects the result.
 """
 
 import argparse
@@ -67,69 +72,16 @@ IPC_IFACES = {
     },
 }
 
-# Per-channel wire constants: iface -> method -> (funcHash, fencepost).
-# Stable and beta are separate builds and have re-rolled these independently.
-IPC_CONSTANTS = {
-    "stable": {
-        "IClientUser": {
-            "GetSteamID": ("D6FC3200", "D7058CA5"),
-            "GetAppOwnershipTicketExtendedData": ("C7E71245", "C8449840"),
-            "RequestEncryptedAppTicket": ("25D6BB1D", "2646B663"),
-            "GetEncryptedAppTicket": ("E0468CB4", "E0B80200"),
-        },
-        "IClientUtils": {
-            "GetAppID": ("09607EC4", "0AFE7552"),
-            "GetAPICallResult": ("2D3D3947", "2EDF5EE6"),
-        },
-    },
-    "beta": {
-        "IClientUser": {
-            "GetSteamID": ("D6FC3200", "D7058CA5"),
-            "GetAppOwnershipTicketExtendedData": ("5578709F", "55D3418F"),
-            "RequestEncryptedAppTicket": ("BBB80477", "BC2703B9"),
-            "GetEncryptedAppTicket": ("25D6BB1C", "2646F563"),
-        },
-        "IClientUtils": {
-            "GetAppID": ("09607EC0", "0AFF7152"),
-            "GetAPICallResult": ("2D3D397B", "2EE05B1E"),
-        },
-    },
-}
+def method_table(spec):
+    """方法表只保留名字和参数个数。
 
-
-# SHA-scoped correction for Stable 1794536281. Do not apply these indexes or
-# constants to another build merely because its channel matches. Full profile
-# is needed: this Stable build no longer has the legacy Stable constants above.
-# RVAs still resolve from RTTI/vtable/pdata, not from these profiles.
-# Evidence: docs/ipc-669fa08e.md.
-IPC_BUILD_METHODS = {
-    "669fa08e259277fbf5a1dfe15ce88afe734e89151194304b44d92f418dcc985b": {
-        "IClientUser": {
-            "GetSteamID": (10, "D6FC3200", "D7058CA5", 0),
-            "GetAppOwnershipTicketExtendedData": (105, "5578709F", "55D3418F", 2),
-            "RequestEncryptedAppTicket": (121, "25D6BB1C", "2646F563", 2),
-            "GetEncryptedAppTicket": (122, "E0468CB5", "E0B84102", 1),
-        },
-        "IClientUtils": {
-            "GetAppID": (19, "09607EC2", "0AFEF352", 0),
-            "GetAPICallResult": (24, "2D3D3979", "2EDFDD1A", 3),
-        },
-    },
-}
-
-
-def channel_spec(iface, spec, channel, dll_sha=None):
-    """Use an exact-build profile if known, otherwise retain channel defaults."""
-    consts = IPC_CONSTANTS[channel][iface]
-    overrides = IPC_BUILD_METHODS.get(dll_sha, {}).get(iface, {})
-    methods = []
-    for name, idx, argc in spec["methods"]:
-        if name in overrides:
-            idx, func_hash, fence, argc = overrides[name]
-        else:
-            func_hash, fence = consts[name]
-        methods.append((name, idx, func_hash, fence, argc))
-    return {**spec, "methods": methods}
+    槽位号和两个通讯常量都随每次重新编译变动，全部改由解析器从二进制里读，
+    这里不再维护任何渠道常量表，也就不会再出现「表对不上二进制」的问题。
+    """
+    return {**spec, "methods": [
+        (name, 0, "00000000", "00000000", argc)
+        for name, _idx, argc in spec["methods"]
+    ]}
 
 
 def image_base(buf) -> int:
@@ -223,6 +175,7 @@ def find_vtable(img, spans, td_rva, base):
 
 
 def check_wrapper(img, func_rva, funchash: str, pdata) -> bool:
+    """确认某个 RVA 是 pdata 登记过的函数，且函数体里确实写了这个常量。"""
     if func_rva not in pdata:
         return False
     o = img.rva2off(func_rva)
@@ -231,23 +184,136 @@ def check_wrapper(img, func_rva, funchash: str, pdata) -> bool:
     return bytes.fromhex(funchash)[::-1] in bytes(img.buf[o:o + HASH_WINDOW])
 
 
+def wrapper_api_name(img, func_rva, span=0x120):
+    """从包装函数开头的 RIP 相对 lea 里取出它转发的方法名。
+
+    每个 vtable 槽位的包装函数都会把自己翻译的方法名加载到寄存器，
+    再交给统一的转发逻辑，所以函数体前几十条指令里就有这个名字。
+    按名字定位比按槽位号硬编码可靠得多，槽位号每次重新编译都可能挪。
+    """
+    o = img.rva2off(func_rva)
+    if o is None:
+        return None
+    body = bytes(img.buf[o:o + span])
+    i = 0
+    while i < len(body) - 7:
+        op = body[i]
+        if op in (0x48, 0x49, 0x4C, 0x4D) and body[i + 1] == 0x8D and (body[i + 2] & 0xC7) == 0x05:
+            disp = struct.unpack_from("<i", body, i + 3)[0]
+            to = img.rva2off(func_rva + (i + 7) + disp)
+            if to is not None:
+                raw = bytes(img.buf[to:to + 64]).split(b"\x00")[0]
+                try:
+                    text = raw.decode("ascii")
+                except UnicodeDecodeError:
+                    text = ""
+                if len(text) >= 4 and all(32 <= ord(c) < 127 for c in text):
+                    return text
+            i += 7
+            continue
+        i += 1
+    return None
+
+
+def _mov_imm32_length(body, i):
+    """C7 /0 这条指令从 i 开始的总长度和立即数；不是该指令则返回 None。
+
+    形如 mov dword ptr [reg+disp], imm32。寻址方式随编译器优化变化，
+    基址可能是 rsp 也可能是 rbp，位移有 8 位也有 32 位，这里按 ModRM 解长度，
+    免得换一版编译就找不到。
+    """
+    if body[i] != 0xC7:
+        return None
+    if i + 2 > len(body):
+        return None
+    modrm = body[i + 1]
+    if (modrm >> 3) & 7 != 0:
+        return None
+    mod = (modrm >> 6) & 3
+    rm = modrm & 7
+    pos = i + 2
+    if mod != 3 and rm == 4:
+        if pos >= len(body):
+            return None
+        sib = body[pos]
+        pos += 1
+        if mod == 0 and (sib & 7) == 5:
+            pos += 4
+    if mod == 0:
+        if rm == 5:
+            pos += 4
+    elif mod == 1:
+        pos += 1
+    elif mod == 2:
+        pos += 4
+    if pos + 4 > len(body):
+        return None
+    return pos + 4 - i, struct.unpack_from("<I", body, pos)[0]
+
+
+def wrapper_constants(img, func_rva, span=0x400):
+    """包装函数写进 IPC 缓冲区的两个立即数：先 funcHash 再 fencepost。"""
+    o = img.rva2off(func_rva)
+    if o is None:
+        return []
+    body = bytes(img.buf[o:o + span])
+    vals = []
+    i = 0
+    while i < len(body) - 2:
+        hit = _mov_imm32_length(body, i)
+        if hit is not None:
+            length, value = hit
+            vals.append(value)
+            i += length
+            continue
+        i += 1
+    return vals
+
+
+# vtable 槽位上限：索引超过这个范围说明表尾已经越过，不必再扫。
+MAX_VTABLE_SLOTS = 192
+
+
 def resolve_iface(spec, img, spans, base, pdata):
+    """按方法名在 vtable 里反查槽位，再从包装函数里读出两个通讯常量。
+
+    槽位号和常量都随版本变动，只有方法名和接口本身稳定，因此全部靠名字定位。
+    每个方法要求唯一命中，重复或缺失都直接失败，避免静默写错。
+    """
     td = find_td(img, spans, spec["td"])
     if td is None:
-        return None, None, f'no TD {spec["td"]!r}'
+        return None, None, f'no TD {spec["td"]!r}', None
     vt, err = find_vtable(img, spans, td, base)
     if err is not None:
-        return None, None, err
-    methods = {}
-    for name, idx, funchash, _fence, _argc in spec["methods"]:
+        return None, None, err, None
+
+    wanted = {name: argc for name, _idx, _fh, _fp, argc in spec["methods"]}
+    found = {}
+    for idx in range(MAX_VTABLE_SLOTS):
         f = _u64(img, vt + idx * 8)
         if f is None:
-            return None, None, f"slot {idx} unreadable"
+            break
         f -= base
-        if not check_wrapper(img, f, funchash, pdata):
-            return None, None, f"{name}: wrapper {f:#x} fails hash check"
+        if f not in pdata:
+            continue
+        name = wrapper_api_name(img, f)
+        if name in wanted and name not in found:
+            vals = wrapper_constants(img, f)
+            if len(vals) < 2:
+                return None, None, f"{name}: wrapper {f:#x} has no wire constants", None
+            found[name] = (idx, f, vals[0], vals[1])
+
+    missing = [n for n in wanted if n not in found]
+    if missing:
+        return None, None, "not found by name: " + ", ".join(missing), None
+
+    methods = {}
+    resolved = []
+    for name, _idx, _fh, _fp, argc in spec["methods"]:
+        idx, f, funchash, fence = found[name]
         methods[name] = f
-    return vt, methods, None
+        resolved.append((name, idx, f"{funchash:08X}", f"{fence:08X}", argc))
+    return vt, methods, None, resolved
 
 
 def render_toml(resolved) -> str:
@@ -279,12 +345,13 @@ def cmd_resolve(args):
     pdata = set(entries)
     resolved, failed = [], []
     for iface, base_spec in IPC_IFACES.items():
-        spec = channel_spec(iface, base_spec, args.channel, dll_sha)
-        vt, methods, err = resolve_iface(spec, img, spans, base, pdata)
+        spec = method_table(base_spec)
+        vt, methods, err, resolved_methods = resolve_iface(spec, img, spans, base, pdata)
         if err is not None:
             failed.append((iface, err))
             print(f"FAIL {iface}: {err}")
         else:
+            spec = {**spec, "methods": resolved_methods}
             resolved.append((iface, spec, vt, methods))
             print(f"{iface}: vtable=0x{vt:X} " +
                   " ".join(f"{m}=0x{w:X}" for m, w in methods.items()))
@@ -315,7 +382,8 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("resolve")
     r.add_argument("--dll", required=True)
-    r.add_argument("--channel", required=True, choices=sorted(IPC_CONSTANTS))
+    # 渠道已经不影响解析结果，保留这个参数只是为了不破坏现有调用方式。
+    r.add_argument("--channel", default="stable", choices=["stable", "beta"])
     r.add_argument("--out-dir", default=None)
     r.add_argument("--verify", default=None)
     args = ap.parse_args()

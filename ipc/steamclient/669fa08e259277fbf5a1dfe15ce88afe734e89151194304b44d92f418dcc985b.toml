@@ -11,10 +11,10 @@ fencepost = "0xD7058CA5"
 argc = 0
 
 [IClientUser.GetAppOwnershipTicketExtendedData]
-method_index = 105
-funcHash = "0x5578709F"
-wrapper_rva = "0x781400"
-fencepost = "0x55D3418F"
+method_index = 106
+funcHash = "0xC7E71244"
+wrapper_rva = "0x7815B0"
+fencepost = "0xC844D740"
 argc = 2
 
 [IClientUser.RequestEncryptedAppTicket]

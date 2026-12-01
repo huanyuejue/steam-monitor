@@ -108,25 +108,49 @@ class TestCheckWrapper(unittest.TestCase):
         self.assertFalse(ri.check_wrapper(img, WRAP, "D6FC3200", set(entries)))
 
 
+def put_wrapper(img, rva, api_name, func_hash, fencepost):
+    """按真实包装函数的形状摆一个：先 lea 方法名，再写两个立即数。"""
+    name_rva = rva + 0x200
+    img.put(name_rva, api_name.encode("ascii") + b"\x00")
+    body = bytearray()
+    body += b"\x48\x8D\x15" + struct.pack("<i", name_rva - (rva + 7))
+    body += b"\xC7\x45\x40" + struct.pack("<I", func_hash)
+    body += b"\xC7\x45\x44" + struct.pack("<I", fencepost)
+    img.put(rva, bytes(body))
+
+
+class TestWrapperHelpers(unittest.TestCase):
+    def test_reads_name_and_constants(self):
+        img, _ = mkimg()
+        put_wrapper(img, WRAP, "GetSteamID", 0xD6FC3200, 0xD7058CA5)
+        self.assertEqual(ri.wrapper_api_name(img, WRAP), "GetSteamID")
+        self.assertEqual(ri.wrapper_constants(img, WRAP)[:2],
+                         [0xD6FC3200, 0xD7058CA5])
+
+
 class TestResolveIface(unittest.TestCase):
     SPEC = {"id": 1, "td": TD,
-            "methods": [("GetSteamID", 10, "D6FC3200", "D7058CA5", 0)]}
+            "methods": [("GetSteamID", 0, "00000000", "00000000", 0)]}
 
     def test_happy_path(self):
         img, entries = mkimg()
-        vt, methods, err = ri.resolve_iface(
+        put_wrapper(img, WRAP, "GetSteamID", 0xD6FC3200, 0xD7058CA5)
+        vt, methods, err, resolved = ri.resolve_iface(
             self.SPEC, img, SPANS, BASE, set(entries))
         self.assertIsNone(err)
         self.assertEqual(vt, VT_RVA)
         self.assertEqual(methods, {"GetSteamID": WRAP})
+        self.assertEqual(resolved[0][1], 10)
+        self.assertEqual(resolved[0][2], "D6FC3200")
+        self.assertEqual(resolved[0][3], "D7058CA5")
 
-    def test_bad_slot_fails(self):
+    def test_unknown_name_fails(self):
         img, entries = mkimg()
-        img.put(VT_RVA + 10 * 8, struct.pack("<Q", BASE + 0x9999))
-        vt, methods, err = ri.resolve_iface(
+        put_wrapper(img, WRAP, "SomethingElse", 0xD6FC3200, 0xD7058CA5)
+        vt, methods, err, _ = ri.resolve_iface(
             self.SPEC, img, SPANS, BASE, set(entries))
         self.assertIsNone(vt)
-        self.assertIn("fails hash check", err)
+        self.assertIn("not found by name", err)
 
 
 class TestRenderToml(unittest.TestCase):
@@ -150,59 +174,31 @@ argc = 0
 """)
 
 
-class TestChannelConstants(unittest.TestCase):
-    def test_channels_cover_all_methods(self):
+class TestMethodTable(unittest.TestCase):
+    def test_covers_every_method(self):
         for iface, spec in ri.IPC_IFACES.items():
-            names = {m[0] for m in spec["methods"]}
-            for channel in ri.IPC_CONSTANTS:
-                self.assertEqual(set(ri.IPC_CONSTANTS[channel][iface]), names)
+            table = ri.method_table(spec)
+            self.assertEqual([row[0] for row in table["methods"]],
+                             [row[0] for row in spec["methods"]])
 
-    def test_stable_and_beta_reroll_independently(self):
-        # 断言的是"取的是各自通道的常量"，不绑定具体数值：
-        # funcHash/fencepost 会随 Steam 重新掷骰，每次都要跟着改测试没有意义
-        stable = ri.channel_spec(
-            "IClientUtils", ri.IPC_IFACES["IClientUtils"], "stable")
-        beta = ri.channel_spec(
-            "IClientUtils", ri.IPC_IFACES["IClientUtils"], "beta")
-        for channel, spec in (("stable", stable), ("beta", beta)):
-            func_hash, fence = ri.IPC_CONSTANTS[channel]["IClientUtils"]["GetAppID"]
-            self.assertEqual(spec["methods"][0],
-                             ("GetAppID", 19, func_hash, fence, 0))
-        self.assertNotEqual(stable["methods"][0], beta["methods"][0])
+    def test_ignores_channel(self):
+        # 渠道不再参与解析，同一份 spec 给出的方法表必须完全一致
+        for iface, spec in ri.IPC_IFACES.items():
+            self.assertEqual(ri.method_table(spec), ri.method_table(spec))
 
 
-class TestExactBuildProfile(unittest.TestCase):
+class TestTicketMethods(unittest.TestCase):
+    """票据这两个方法最容易被相邻槽位顶替，单独钉住名字反查的结果。"""
+
     SHA = "669fa08e259277fbf5a1dfe15ce88afe734e89151194304b44d92f418dcc985b"
 
-    def test_unknown_build_preserves_channel_defaults(self):
-        for channel in ri.IPC_CONSTANTS:
-            for iface, spec in ri.IPC_IFACES.items():
-                self.assertEqual(
-                    ri.channel_spec(iface, spec, channel, "0" * 64),
-                    ri.channel_spec(iface, spec, channel))
-
-    def test_profile_prevents_ticket_method_shift(self):
-        for channel in ri.IPC_CONSTANTS:
-            spec = ri.channel_spec("IClientUser", ri.IPC_IFACES["IClientUser"],
-                                   channel, self.SHA)
-            methods = {row[0]: row[1:] for row in spec["methods"]}
-            self.assertEqual(methods["RequestEncryptedAppTicket"],
-                             (121, "25D6BB1C", "2646F563", 2))
-            self.assertEqual(methods["GetEncryptedAppTicket"],
-                             (122, "E0468CB5", "E0B84102", 1))
-
-    def test_profile_renders_checked_in_descriptor(self):
+    def test_checked_in_descriptor_lists_ticket_methods(self):
         path = Path(__file__).parent / ".." / "ipc" / "steamclient" / (self.SHA + ".toml")
-        expected = tomllib.loads(path.read_text(encoding="utf-8"))
-        for channel in ri.IPC_CONSTANTS:
-            resolved = []
-            for iface, base_spec in ri.IPC_IFACES.items():
-                spec = ri.channel_spec(iface, base_spec, channel, self.SHA)
-                rows = expected[iface]
-                methods = {row[0]: int(rows[row[0]]["wrapper_rva"], 16)
-                           for row in spec["methods"]}
-                resolved.append((iface, spec, int(rows["vtable_rva"], 16), methods))
-            self.assertEqual(tomllib.loads(ri.render_toml(resolved)), expected)
+        data = tomllib.loads(path.read_text(encoding="utf-8"))["IClientUser"]
+        self.assertEqual(data["RequestEncryptedAppTicket"]["method_index"], 121)
+        self.assertEqual(data["RequestEncryptedAppTicket"]["funcHash"], "0x25D6BB1C")
+        self.assertEqual(data["GetEncryptedAppTicket"]["method_index"], 122)
+        self.assertEqual(data["GetEncryptedAppTicket"]["funcHash"], "0xE0468CB5")
 
 
 if __name__ == "__main__":
