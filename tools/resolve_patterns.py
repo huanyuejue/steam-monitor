@@ -551,7 +551,9 @@ class Ctx:
         try:
             from capstone import Cs, CS_ARCH_X86, CS_MODE_64
         except ImportError:
-            return None
+            raise RuntimeError(
+                "capstone is required to walk .pdata fragments; install it or "
+                "the call-graph rules cannot resolve") from None
         md = getattr(self, "_x64_disasm_plain", None)
         if md is None:
             md = Cs(CS_ARCH_X86, CS_MODE_64)
@@ -610,7 +612,11 @@ class Ctx:
             from capstone import Cs, CS_ARCH_X86, CS_MODE_64
             from capstone.x86_const import X86_INS_CALL, X86_OP_IMM
         except ImportError:
-            return {}
+            # 不能静默返回空：调用关系是推导的唯一依据，缺了反汇编就会退化成
+            # 「0 个候选」，看起来像规则失效，实际是环境没装依赖。大声失败。
+            raise RuntimeError(
+                "capstone is required to walk call sites; install it or the "
+                "call-graph rules cannot resolve") from None
         md = getattr(self, "_x64_disasm", None)
         if md is None:
             md = Cs(CS_ARCH_X86, CS_MODE_64)
@@ -1082,7 +1088,21 @@ def cmd_resolve(args):
     return 1 if failed else 0
 
 
+def _require_capstone() -> None:
+    """调用图规则全靠反汇编走 E8，缺了它整条链路都推不出来。
+
+    这里一次性检查并给出可执行的提示，避免跑到一半才在某个条目上炸掉。
+    """
+    try:
+        import capstone  # noqa: F401
+    except ImportError:
+        sys.exit(
+            "error: capstone is required (call-graph rules disassemble to find "
+            "call sites).\n       install it with: pip install capstone")
+
+
 def main() -> int:
+    _require_capstone()
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("survey")
