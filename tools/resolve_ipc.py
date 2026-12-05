@@ -60,6 +60,12 @@ IPC_IFACES = {
             ("GetAppOwnershipTicketExtendedData", 105, 2),
             ("RequestEncryptedAppTicket", 120, 2),
             ("GetEncryptedAppTicket", 121, 1),
+            # 联机认证票。Steam 有几个重载，游戏可能调任意一个，先都收进来。
+            ("GetAuthSessionTicket", 111, 2),
+            ("GetAuthSessionTicketV2", 112, 2),
+            ("GetAuthSessionTicketV3", 113, 2),
+            ("GetAuthSessionTicketForGameID", 115, 3),
+            ("GetAuthTicketForWebApi", 114, 1),
         ],
     },
     "IClientUtils": {

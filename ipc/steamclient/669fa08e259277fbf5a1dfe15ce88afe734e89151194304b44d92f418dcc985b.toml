@@ -31,6 +31,41 @@ wrapper_rva = "0x794140"
 fencepost = "0xE0B84102"
 argc = 1
 
+[IClientUser.GetAuthSessionTicket]
+method_index = 111
+funcHash = "0xC9AFAD04"
+wrapper_rva = "0x782E00"
+fencepost = "0xCA14171B"
+argc = 2
+
+[IClientUser.GetAuthSessionTicketV2]
+method_index = 112
+funcHash = "0x2F131F9D"
+wrapper_rva = "0x7833B0"
+fencepost = "0x2F7BB8C5"
+argc = 2
+
+[IClientUser.GetAuthSessionTicketV3]
+method_index = 113
+funcHash = "0x57939546"
+wrapper_rva = "0x7835A0"
+fencepost = "0x57FE2676"
+argc = 2
+
+[IClientUser.GetAuthSessionTicketForGameID]
+method_index = 115
+funcHash = "0x3994092E"
+wrapper_rva = "0x782FE0"
+fencepost = "0x39FAAA4E"
+argc = 3
+
+[IClientUser.GetAuthTicketForWebApi]
+method_index = 114
+funcHash = "0x6241FE6B"
+wrapper_rva = "0x783790"
+fencepost = "0x62ADCAA0"
+argc = 1
+
 [IClientUtils]
 interface_id = 4
 vtable_rva = "0x135D7B0"
