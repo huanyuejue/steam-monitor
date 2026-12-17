@@ -188,7 +188,9 @@ def p2_runframe(ctx, appid):
     prev = ctx.entries[i - 1]
     if ctx.func_size(prev) > 0x20:
         return None, f"RunFrame prev too big {prev:#x}"
-    return prev, None
+    # 编译器用链式 pdata 把序言和冷段拆成同一个函数的多个片段时，
+    # prev 不是可下钩的函数入口，要顺链回到主入口。
+    return ctx.pdata_root(prev) or prev, None
 
 
 def p2_rf32(ctx, F):
@@ -519,9 +521,11 @@ class Ctx:
             unwind_rva = unwind & 0x7FFFFFFF
             if unwind_rva and (unwind & 0x80000000) == 0:
                 uo = self.img.rva2off(unwind_rva)
-                if uo is not None and uo + 4 <= len(buf) and buf[uo] & 0x4:
-                    # 链式记录跟在 UNWIND_INFO 头后面，按 4 字节对齐
-                    co = (uo + 4 + 3) & ~3
+                # Flags 是首字节的高 5 位，UNW_FLAG_CHAININFO 的值是 0x4。
+                if uo is not None and uo + 4 <= len(buf) and (buf[uo] >> 3) & 0x4:
+                    # 链式 RUNTIME_FUNCTION 排在 UnwindCode 数组后面，槽位按偶数取整。
+                    cnt = buf[uo + 2]
+                    co = uo + 4 + 2 * ((cnt + 1) & ~1)
                     if co + 12 <= len(buf):
                         parent = struct.unpack_from("<I", buf, co)[0]
             out[begin] = (end, parent)
@@ -1057,11 +1061,21 @@ def cmd_survey(args):
                 print(f"    0x{tgt:X} x{n} [{tag}]")
 
 
+def reject_chained_fragments(ctx, found, failed):
+    """输出前拦下链式 pdata 片段：它也是合法的函数开始，但序言不在片段里。"""
+    for name, (rva, _sig) in list(found.items()):
+        root = ctx.pdata_root(rva)
+        if root is not None and root != rva:
+            failed.append((name, f"chained pdata fragment {rva:#x}, root is {root:#x}"))
+            del found[name]
+
+
 def cmd_resolve(args):
     from hashlib import sha256
     dll = Path(args.dll)
     ctx = Ctx(dll)
     found, failed = resolve(ctx, args.side)
+    reject_chained_fragments(ctx, found, failed)
     truth = {}
     if args.verify:
         truth = {e["name"]: int(e["rva"], 16)

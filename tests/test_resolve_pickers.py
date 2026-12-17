@@ -1,4 +1,5 @@
 import importlib.util
+import struct
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,6 +42,7 @@ def mkctx(entries=(), callees=None, callers=None, refs=None,
         ff15_refs=lambda slots: extra.get("ff15", {}),
         prefix_index=lambda n: extra.get("prefix", {}),
         func_of=lambda f: f,
+        pdata_root=lambda f: (extra.get("pdata_root") or {}).get(f, f),
     )
     return ns
 
@@ -277,6 +279,14 @@ class TestSteamUiPickers(unittest.TestCase):
                     callees={0xD002: {0xD003}}, sizes={0xD001: 0x16})
         self.assertEqual(rp.p2_runframe(ctx, 0xD003), (0xD001, None))
 
+    def test_runframe_prev_chained_fragment_uses_root(self):
+        ROOT, FRAG, COLD, APPID = 0x703630, 0x703639, 0x703654, 0x6F5400
+        ctx = mkctx(entries=[ROOT, FRAG, COLD],
+                    rstrings={COLD: list(rp.COLDWANT)},
+                    callees={COLD: {APPID}}, sizes={FRAG: 0x1B},
+                    pdata_root={FRAG: ROOT, COLD: ROOT})
+        self.assertEqual(rp.p2_runframe(ctx, APPID), (ROOT, None))
+
     def test_shouldshow(self):
         F, B, T1, T2, S = 0xE010, 0xE020, 0xE011, 0xE012, 0xE013
         ctx = mkctx(callees={F: {T1, T2}, B: {F, S}, S: {T1}},
@@ -379,6 +389,49 @@ class TestSourceRootNormalization(unittest.TestCase):
 
     def test_plain_string_untouched(self):
         self.assertEqual(rp.canon("num >= 0"), "num >= 0")
+
+
+class TestPdataChain(unittest.TestCase):
+    ROOT, CHILD, ROOT_END = 0x3000, 0x3004, 0x3010
+    U_ROOT, U_CHILD = 0x2000, 0x2040
+
+    def _ctx(self):
+        img = Img()
+        img.exc_rva = 0x1000
+        img.exc_sz = 24
+        img.put(0x1000,
+                struct.pack("<III", self.ROOT, self.CHILD, self.U_ROOT) +
+                struct.pack("<III", self.CHILD, self.ROOT_END, self.U_CHILD))
+        img.put(self.U_ROOT, bytes([0x01, 4, 0, 0]))
+        # Flags 在高 5 位（CHAININFO=0x4）；CountOfCodes=1 时补一个偶数槽位。
+        img.put(self.U_CHILD, bytes([0x21, 4, 1, 0]) + b"\x00" * 4 +
+                struct.pack("<III", self.ROOT, self.CHILD, self.U_ROOT))
+        ctx = rp.Ctx.__new__(rp.Ctx)
+        ctx.img = img
+        ctx._pdata_records = rp.Ctx._load_pdata_records(ctx)
+        return ctx
+
+    def test_chaininfo_is_followed_to_root(self):
+        ctx = self._ctx()
+        self.assertEqual(ctx._pdata_records[self.CHILD],
+                         (self.ROOT_END, self.ROOT))
+        self.assertEqual(ctx._pdata_records[self.ROOT],
+                         (self.CHILD, rp.INVALID_CHAIN))
+        self.assertEqual(ctx.pdata_root(self.CHILD), self.ROOT)
+
+
+class TestChainedFragmentRejection(unittest.TestCase):
+    def test_fragment_rejected_and_root_kept(self):
+        found = {"A": (0x703639, "sig"), "B": (0x703630, "sig"),
+                 "C": (0x1, "sig")}
+        failed = []
+        roots = {0x703639: 0x703630}
+        ctx = SimpleNamespace(pdata_root=lambda rva: roots.get(rva))
+        rp.reject_chained_fragments(ctx, found, failed)
+        self.assertEqual(set(found), {"B", "C"})
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0][0], "A")
+        self.assertIn("chained pdata fragment", failed[0][1])
 
 
 if __name__ == "__main__":
